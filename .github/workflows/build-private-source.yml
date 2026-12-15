@@ -287,13 +287,13 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t XML_FILES < <(find app/build/test-results -type f -name 'TEST-*.xml' -print | sort)
-          if [[ \${#XML_FILES[@]} -eq 0 ]]; then
+          if [[ ${#XML_FILES[@]} -eq 0 ]]; then
             echo "::error::Gradle completed but no JUnit XML test reports were found."
             exit 1
           fi
           SUMMARY="$RUNNER_TEMP/automix-unit-test-summary.md"
           ARCHIVE="$RUNNER_TEMP/automix-junit-results.zip"
-          python3 - "$SUMMARY" "$ARCHIVE" "\${XML_FILES[@]}" <<'PY'
+          python3 - "$SUMMARY" "$ARCHIVE" "${XML_FILES[@]}" <<'PY'
           import sys
           from pathlib import Path
           from zipfile import ZIP_DEFLATED, ZipFile
