@@ -1,0 +1,207 @@
+name: AUTOMIX Temporary Private-Source Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch, tag, or commit in the private Automation repository"
+        required: true
+        default: "implementation/automix-full-plan"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: automix-temporary-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout private AUTOMIX source
+        uses: actions/checkout@v5
+        with:
+          repository: mohammed123-pixel/Automation
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.AUTOMIX_PRIVATE_REPO_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Validate required secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+          PRIVATE_TOKEN: ${{ secrets.AUTOMIX_PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD PRIVATE_TOKEN; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required repository secret is missing: $name"
+              exit 1
+            fi
+          done
+
+      - name: Validate QA script syntax
+        working-directory: source
+        run: bash -n .github/scripts/run-qa-emulator-tests.sh
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Check and test Cloudflare Worker
+        working-directory: source/cloudflare-worker
+        run: |
+          npm run check
+          npm test
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: 8.9
+
+      - name: Restore and normalize persistent signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SOURCE_KEYSTORE="$RUNNER_TEMP/automix-source.keystore"
+          KEYSTORE_FILE="$HOME/.android/automix-signing.jks"
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$SOURCE_KEYSTORE"
+          test -s "$SOURCE_KEYSTORE"
+
+          if keytool -list -keystore "$SOURCE_KEYSTORE" -storetype PKCS12 \
+              -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            SOURCE_STORE_TYPE="PKCS12"
+            SOURCE_KEY_PASSWORD="$KEYSTORE_PASSWORD"
+          elif keytool -list -keystore "$SOURCE_KEYSTORE" -storetype JKS \
+              -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            SOURCE_STORE_TYPE="JKS"
+            SOURCE_KEY_PASSWORD="$KEY_PASSWORD"
+          else
+            echo "::error::Signing keystore validation failed."
+            exit 1
+          fi
+
+          keytool -importkeystore -noprompt \
+            -srckeystore "$SOURCE_KEYSTORE" -srcstoretype "$SOURCE_STORE_TYPE" \
+            -srcstorepass "$KEYSTORE_PASSWORD" -srcalias "$KEY_ALIAS" \
+            -srckeypass "$SOURCE_KEY_PASSWORD" \
+            -destkeystore "$KEYSTORE_FILE" -deststoretype JKS \
+            -deststorepass "$KEYSTORE_PASSWORD" \
+            -destkeypass "$KEY_PASSWORD" -destalias "$KEY_ALIAS" >/dev/null
+
+          keytool -list -keystore "$KEYSTORE_FILE" -storetype JKS \
+            -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
+          keytool -certreq -alias "$KEY_ALIAS" -keystore "$KEYSTORE_FILE" \
+            -storetype JKS -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" -file "$RUNNER_TEMP/automix-check.csr" >/dev/null
+          rm -f "$RUNNER_TEMP/automix-check.csr" "$SOURCE_KEYSTORE"
+          chmod 600 "$KEYSTORE_FILE"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Build APKs
+        id: build_apks
+        working-directory: source
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle assembleAutomixDebug assembleLegacyMigrationDebug assembleAutomixQa --stacktrace --profile
+
+      - name: Run unit tests
+        id: unit_tests
+        if: steps.build_apks.outcome == 'success'
+        working-directory: source
+        run: gradle testAutomixDebugUnitTest --stacktrace
+
+      - name: Compile isolated QA instrumentation sources
+        if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success'
+        working-directory: source
+        run: |
+          gradle :app:compileAutomixQaAndroidTestKotlin --stacktrace --profile
+          gradle help --task connectedAutomixQaAndroidTest --stacktrace
+
+      - name: Inspect APK identities and QA permissions
+        if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          AAPT="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt | sort -V | tail -n 1)"
+          test -x "$AAPT"
+          DEBUG_APK="app/build/outputs/apk/automix/debug/app-automix-debug.apk"
+          MIGRATION_APK="app/build/outputs/apk/legacyMigration/debug/app-legacyMigration-debug.apk"
+          QA_APK="app/build/outputs/apk/automix/qa/app-automix-qa.apk"
+          test -s "$DEBUG_APK"
+          test -s "$MIGRATION_APK"
+          test -s "$QA_APK"
+          "$AAPT" dump badging "$DEBUG_APK" | grep -F "package: name='com.automation.automix'"
+          "$AAPT" dump badging "$MIGRATION_APK" | grep -F "package: name='com.example.myautomation'"
+          "$AAPT" dump badging "$QA_APK" | grep -F "package: name='com.automation.automix.qa'"
+          if "$AAPT" dump permissions "$QA_APK" | grep -Eq '^uses-permission(-sdk-[0-9]+)?: '; then
+            echo "::error::QA APK declares Android permissions unexpectedly."
+            exit 1
+          fi
+          sha256sum "$DEBUG_APK" "$MIGRATION_APK" "$QA_APK" | tee "$RUNNER_TEMP/automix-apk-sha256.txt"
+
+      - name: Publish APKs to private Automation release
+        if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success'
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMIX_PRIVATE_REPO_TOKEN }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          TAG="temporary-build-${GITHUB_RUN_NUMBER}"
+          DEBUG_APK="app/build/outputs/apk/automix/debug/app-automix-debug.apk"
+          MIGRATION_APK="app/build/outputs/apk/legacyMigration/debug/app-legacyMigration-debug.apk"
+          QA_APK="app/build/outputs/apk/automix/qa/app-automix-qa.apk"
+          gh release create "$TAG" "$DEBUG_APK" "$MIGRATION_APK" "$QA_APK" \
+            --repo mohammed123-pixel/Automation \
+            --title "AUTOMIX temporary build #${GITHUB_RUN_NUMBER}" \
+            --notes "Temporary build pipeline. Source ref: ${SOURCE_REF}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          mapfile -t OLD_TAGS < <(gh release list --repo mohammed123-pixel/Automation \
+            --limit 100 --json tagName,publishedAt \
+            --jq 'sort_by(.publishedAt) | reverse | .[2:][] | .tagName')
+          for old_tag in "${OLD_TAGS[@]}"; do
+            gh release delete "$old_tag" --repo mohammed123-pixel/Automation --cleanup-tag --yes
+          done
+
+      - name: Build summary
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build_apks.outcome }}
+          TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
+          QA_COMPILE_OUTCOME: ${{ job.status }}
+        run: |
+          {
+            echo "## AUTOMIX temporary build"
+            echo "- Source: ${{ inputs.source_ref }}"
+            echo "- APK build: $BUILD_OUTCOME"
+            echo "- Unit tests: $TEST_OUTCOME"
+            echo "- Job status: $QA_COMPILE_OUTCOME"
+            echo "- APKs are published only after build and unit tests pass."
+            echo "- No Actions artifacts are uploaded to this public repository."
+            echo "- Emulator UI tests remain a separate manual QA gate."
+          } >> "$GITHUB_STEP_SUMMARY"
