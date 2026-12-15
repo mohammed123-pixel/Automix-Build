@@ -155,6 +155,7 @@ jobs:
       - name: Analyze Gradle APK build profile
         id: profile_analysis
         if: steps.build_apks.outcome == 'success'
+        continue-on-error: true
         working-directory: source
         run: |
           set -euo pipefail
@@ -278,6 +279,66 @@ jobs:
         working-directory: source
         run: gradle testAutomixDebugUnitTest --stacktrace
 
+      - name: Summarize Android unit test results
+        id: unit_report
+        if: steps.unit_tests.outcome == 'success'
+        continue-on-error: true
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mapfile -t XML_FILES < <(find app/build/test-results -type f -name 'TEST-*.xml' -print | sort)
+          if [[ \${#XML_FILES[@]} -eq 0 ]]; then
+            echo "::error::Gradle completed but no JUnit XML test reports were found."
+            exit 1
+          fi
+          SUMMARY="$RUNNER_TEMP/automix-unit-test-summary.md"
+          ARCHIVE="$RUNNER_TEMP/automix-junit-results.zip"
+          python3 - "$SUMMARY" "$ARCHIVE" "\${XML_FILES[@]}" <<'PY'
+          import sys
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+          from xml.etree import ElementTree as ET
+
+          summary = Path(sys.argv[1])
+          archive = Path(sys.argv[2])
+          files = [Path(value) for value in sys.argv[3:]]
+          total = failures = errors = skipped = 0
+
+          for path in files:
+              root = ET.parse(path).getroot()
+              for case in root.iter("testcase"):
+                  total += 1
+                  failures += case.find("failure") is not None
+                  errors += case.find("error") is not None
+                  skipped += case.find("skipped") is not None
+
+          if total == 0:
+              raise SystemExit("JUnit XML files contained no testcase elements.")
+
+          passed = total - failures - errors - skipped
+          lines = [
+              "# AUTOMIX Android unit-test report",
+              "",
+              f"- Test cases: {total}",
+              f"- Passed: {passed}",
+              f"- Failures: {failures}",
+              f"- Errors: {errors}",
+              f"- Skipped: {skipped}",
+              f"- XML report files: {len(files)}",
+              "",
+          ]
+          summary.write_text("\n".join(lines), encoding="utf-8")
+          with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
+              for path in files:
+                  bundle.write(path, path.as_posix())
+          print(summary.read_text(encoding="utf-8"))
+          if failures or errors:
+              raise SystemExit("JUnit reports contain failures or errors.")
+          PY
+          echo "summary_path=$SUMMARY" >> "$GITHUB_OUTPUT"
+          echo "archive_path=$ARCHIVE" >> "$GITHUB_OUTPUT"
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compile isolated QA instrumentation sources
         id: qa_compile
         if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success'
@@ -318,14 +379,19 @@ jobs:
           SOURCE_REF: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'implementation/automix-full-plan' }}
           PROFILE_REPORT: ${{ steps.profile_analysis.outputs.report_path }}
           PROFILE_SUMMARY: ${{ steps.profile_analysis.outputs.summary_path }}
+          UNIT_TEST_SUMMARY: ${{ steps.unit_report.outputs.summary_path }}
+          UNIT_TEST_ARCHIVE: ${{ steps.unit_report.outputs.archive_path }}
         run: |
           set -euo pipefail
           TAG="temporary-build-${GITHUB_RUN_NUMBER}"
           DEBUG_APK="app/build/outputs/apk/automix/debug/app-automix-debug.apk"
           MIGRATION_APK="app/build/outputs/apk/legacyMigration/debug/app-legacyMigration-debug.apk"
           QA_APK="app/build/outputs/apk/automix/qa/app-automix-qa.apk"
-          gh release create "$TAG" "$DEBUG_APK" "$MIGRATION_APK" "$QA_APK" \
-            "$PROFILE_REPORT" "$PROFILE_SUMMARY" \
+          ASSETS=("$DEBUG_APK" "$MIGRATION_APK" "$QA_APK")
+          for candidate in "$PROFILE_REPORT" "$PROFILE_SUMMARY" "$UNIT_TEST_SUMMARY" "$UNIT_TEST_ARCHIVE"; do
+            if [[ -n "$candidate" && -s "$candidate" ]]; then ASSETS+=("$candidate"); fi
+          done
+          gh release create "$TAG" "${ASSETS[@]}" \
             --repo mohammed123-pixel/Automation \
             --title "AUTOMIX temporary build #${GITHUB_RUN_NUMBER}" \
             --notes "Temporary build pipeline. Source ref: ${SOURCE_REF}. Source SHA: ${SOURCE_SHA}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -343,6 +409,7 @@ jobs:
           TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
           QA_COMPILE_OUTCOME: ${{ steps.qa_compile.outcome }}
           PROFILE_OUTCOME: ${{ steps.profile_analysis.outcome }}
+          UNIT_REPORT_OUTCOME: ${{ steps.unit_report.outcome }}
         run: |
           {
             echo "## AUTOMIX temporary build"
@@ -351,6 +418,7 @@ jobs:
             echo "- APK build: $BUILD_OUTCOME"
             echo "- Gradle profile analysis: $PROFILE_OUTCOME"
             echo "- Unit tests: $TEST_OUTCOME"
+            echo "- JUnit report extraction: $UNIT_REPORT_OUTCOME"
             echo "- QA source compile: $QA_COMPILE_OUTCOME"
             echo "- APKs are published only after build and unit tests pass."
             echo "- No Actions artifacts are uploaded to this public repository."
