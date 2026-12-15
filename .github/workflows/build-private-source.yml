@@ -136,6 +136,7 @@ jobs:
         run: gradle testAutomixDebugUnitTest --stacktrace
 
       - name: Compile isolated QA instrumentation sources
+        id: qa_compile
         if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success'
         working-directory: source
         run: |
@@ -183,7 +184,7 @@ jobs:
             --notes "Temporary build pipeline. Source ref: ${SOURCE_REF}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           mapfile -t OLD_TAGS < <(gh release list --repo mohammed123-pixel/Automation \
             --limit 100 --json tagName,publishedAt \
-            --jq 'sort_by(.publishedAt) | reverse | .[2:][] | .tagName')
+            --jq '[.[] | select(.tagName | startswith("temporary-build-"))] | sort_by(.publishedAt) | reverse | .[2:][] | .tagName')
           for old_tag in "${OLD_TAGS[@]}"; do
             gh release delete "$old_tag" --repo mohammed123-pixel/Automation --cleanup-tag --yes
           done
@@ -193,7 +194,7 @@ jobs:
         env:
           BUILD_OUTCOME: ${{ steps.build_apks.outcome }}
           TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
-          QA_COMPILE_OUTCOME: ${{ job.status }}
+          QA_COMPILE_OUTCOME: ${{ steps.qa_compile.outcome }}
         run: |
           {
             echo "## AUTOMIX temporary build"
