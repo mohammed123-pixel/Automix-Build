@@ -222,19 +222,22 @@ jobs:
 
           parser = ProfileParser()
           parser.feed(report.read_text(encoding="utf-8", errors="replace"))
-          duration_re = re.compile(r"(?i)(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:onds?)?|m|min(?:utes?)?)\b")
+          duration_re = re.compile(r"(?i)(\d+(?:\.\d+)?)\s*(ms|milliseconds?|mins?|minutes?|m|secs?|seconds?|s)")
 
           def duration_ms(row):
-              matches = []
+              cell_totals = []
               for cell in row:
+                  total = 0
                   for value, unit in duration_re.findall(cell):
                       n = float(value)
                       unit = unit.lower()
                       factor = 1 if unit.startswith("ms") or unit.startswith("millisecond") else (
-                          1000 if unit.startswith("s") else 60000
+                          60000 if unit.startswith("m") else 1000
                       )
-                      matches.append(n * factor)
-              return max(matches, default=-1)
+                      total += n * factor
+                  if total > 0:
+                      cell_totals.append(total)
+              return max(cell_totals, default=-1)
 
           timed_rows = []
           for table in parser.tables:
