@@ -29,10 +29,33 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: mohammed123-pixel/Automation
-          ref: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'implementation/automix-full-plan' }}
+          ref: ${{ github.event.client_payload.source_sha || inputs.source_ref || 'implementation/automix-full-plan' }}
           token: ${{ secrets.AUTOMIX_PRIVATE_REPO_TOKEN }}
           path: source
           persist-credentials: false
+
+      - name: Verify exact private source revision
+        id: source_revision
+        working-directory: source
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.client_payload.source_sha || '' }}
+          SOURCE_REF: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'implementation/automix-full-plan' }}
+          PROFILE_REPORT: ${{ steps.profile_analysis.outputs.report_path }}
+          PROFILE_SUMMARY: ${{ steps.profile_analysis.outputs.summary_path }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SOURCE_SHA="$(git rev-parse HEAD)"
+          if [[ -n "$EXPECTED_SOURCE_SHA" && "$ACTUAL_SOURCE_SHA" != "$EXPECTED_SOURCE_SHA" ]]; then
+            echo "::error::Checked-out source SHA does not match dispatched source SHA."
+            echo "Expected: $EXPECTED_SOURCE_SHA"
+            echo "Actual:   $ACTUAL_SOURCE_SHA"
+            exit 1
+          fi
+          echo "Verified source ref: $SOURCE_REF"
+          echo "Verified source SHA: $ACTUAL_SOURCE_SHA"
+          echo "SOURCE_REF=$SOURCE_REF" >> "$GITHUB_ENV"
+          echo "SOURCE_SHA=$ACTUAL_SOURCE_SHA" >> "$GITHUB_ENV"
+          echo "sha=$ACTUAL_SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Validate required secrets
         env:
@@ -131,6 +154,126 @@ jobs:
           set -euo pipefail
           gradle assembleAutomixDebug assembleLegacyMigrationDebug assembleAutomixQa --stacktrace --profile
 
+      - name: Analyze Gradle APK build profile
+        id: profile_analysis
+        if: steps.build_apks.outcome == 'success'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          PROFILE_REPORT="$(find . -type f -path '*/build/reports/profile/profile-*.html' -print | sort | tail -n 1)"
+          if [[ -z "$PROFILE_REPORT" || ! -s "$PROFILE_REPORT" ]]; then
+            echo "::error::Gradle profile report was not generated."
+            exit 1
+          fi
+          SUMMARY="$RUNNER_TEMP/automix-gradle-profile-analysis.md"
+          python3 - "$PROFILE_REPORT" "$SUMMARY" <<'PY'
+          import re
+          import sys
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          report = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+
+          class ProfileParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.tables = []
+                  self.table_depth = 0
+                  self.rows = []
+                  self.row = None
+                  self.cell = None
+                  self.cell_text = []
+                  self.visible = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "table":
+                      self.table_depth += 1
+                      if self.table_depth == 1:
+                          self.rows = []
+                  elif self.table_depth and tag == "tr":
+                      self.row = []
+                  elif self.table_depth and tag in ("td", "th"):
+                      self.cell = tag
+                      self.cell_text = []
+                  elif tag in ("br", "h1", "h2", "h3", "p", "li"):
+                      self.visible.append("\n")
+
+              def handle_data(self, data):
+                  value = " ".join(data.split())
+                  if not value:
+                      return
+                  self.visible.append(value)
+                  if self.cell is not None:
+                      self.cell_text.append(value)
+
+              def handle_endtag(self, tag):
+                  if self.table_depth and tag in ("td", "th") and self.cell is not None:
+                      self.row.append(" ".join(self.cell_text).strip())
+                      self.cell = None
+                      self.cell_text = []
+                  elif self.table_depth and tag == "tr" and self.row is not None:
+                      if any(self.row):
+                          self.rows.append(self.row)
+                      self.row = None
+                  elif tag == "table" and self.table_depth:
+                      self.table_depth -= 1
+                      if self.table_depth == 0 and self.rows:
+                          self.tables.append(self.rows)
+
+          parser = ProfileParser()
+          parser.feed(report.read_text(encoding="utf-8", errors="replace"))
+          duration_re = re.compile(r"(?i)(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:onds?)?|m|min(?:utes?)?)\b")
+
+          def duration_ms(row):
+              matches = []
+              for cell in row:
+                  for value, unit in duration_re.findall(cell):
+                      n = float(value)
+                      unit = unit.lower()
+                      factor = 1 if unit.startswith("ms") or unit.startswith("millisecond") else (
+                          1000 if unit.startswith("s") else 60000
+                      )
+                      matches.append(n * factor)
+              return max(matches, default=-1)
+
+          timed_rows = []
+          for table in parser.tables:
+              for row in table:
+                  ms = duration_ms(row)
+                  if ms >= 0:
+                      timed_rows.append((ms, row))
+
+          lines = [
+              "# AUTOMIX Gradle build profile analysis",
+              "",
+              f"- Profile: {report.as_posix()}",
+              f"- Report size: {report.stat().st_size:,} bytes",
+              "- Scope: APK build invocation (assembleAutomixDebug, assembleLegacyMigrationDebug, assembleAutomixQa).",
+              "",
+          ]
+          if timed_rows:
+              lines += ["## Longest reported durations", "", "| Duration (ms) | Profile row |", "|---:|---|"]
+              for ms, row in sorted(timed_rows, reverse=True)[:25]:
+                  label = " · ".join(row).replace("|", "\\|")
+                  lines.append(f"| {ms:.0f} | {label} |")
+          else:
+              lines += [
+                  "## Extraction status",
+                  "",
+                  "The HTML profile exists, but this parser did not identify duration cells in its tables.",
+                  "The original HTML report is attached to the private release for manual inspection.",
+              ]
+          visible = " ".join(parser.visible)
+          visible = re.sub(r"\s+", " ", visible).strip()
+          lines += ["", "## Report text sample", "", visible[:3500] or "No readable text extracted.", ""]
+          output.write_text("\n".join(lines), encoding="utf-8")
+          print(output.read_text(encoding="utf-8"))
+          PY
+          echo "report_path=$PROFILE_REPORT" >> "$GITHUB_OUTPUT"
+          echo "summary_path=$SUMMARY" >> "$GITHUB_OUTPUT"
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run unit tests
         id: unit_tests
         if: steps.build_apks.outcome == 'success'
@@ -183,8 +326,9 @@ jobs:
           QA_APK="app/build/outputs/apk/automix/qa/app-automix-qa.apk"
           gh release create "$TAG" "$DEBUG_APK" "$MIGRATION_APK" "$QA_APK" \
             --repo mohammed123-pixel/Automation \
+            "$PROFILE_REPORT" "$PROFILE_SUMMARY" \
             --title "AUTOMIX temporary build #${GITHUB_RUN_NUMBER}" \
-            --notes "Temporary build pipeline. Source ref: ${SOURCE_REF}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            --notes "Temporary build pipeline. Source ref: ${SOURCE_REF}. Source SHA: ${SOURCE_SHA}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           mapfile -t OLD_TAGS < <(gh release list --repo mohammed123-pixel/Automation \
             --limit 100 --json tagName,publishedAt \
             --jq '[.[] | select(.tagName | startswith("temporary-build-"))] | sort_by(.publishedAt) | reverse | .[2:][] | .tagName')
@@ -198,13 +342,16 @@ jobs:
           BUILD_OUTCOME: ${{ steps.build_apks.outcome }}
           TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
           QA_COMPILE_OUTCOME: ${{ steps.qa_compile.outcome }}
+          PROFILE_OUTCOME: ${{ steps.profile_analysis.outcome }}
         run: |
           {
             echo "## AUTOMIX temporary build"
-            echo "- Source: ${{ inputs.source_ref }}"
+            echo "- Source ref: ${SOURCE_REF:-unknown}"
+            echo "- Source SHA: ${SOURCE_SHA:-unknown}"
             echo "- APK build: $BUILD_OUTCOME"
+            echo "- Gradle profile analysis: $PROFILE_OUTCOME"
             echo "- Unit tests: $TEST_OUTCOME"
-            echo "- Job status: $QA_COMPILE_OUTCOME"
+            echo "- QA source compile: $QA_COMPILE_OUTCOME"
             echo "- APKs are published only after build and unit tests pass."
             echo "- No Actions artifacts are uploaded to this public repository."
             echo "- Emulator UI tests remain a separate manual QA gate."
