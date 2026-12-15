@@ -40,8 +40,6 @@ jobs:
         env:
           EXPECTED_SOURCE_SHA: ${{ github.event.client_payload.source_sha || '' }}
           SOURCE_REF: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'implementation/automix-full-plan' }}
-          PROFILE_REPORT: ${{ steps.profile_analysis.outputs.report_path }}
-          PROFILE_SUMMARY: ${{ steps.profile_analysis.outputs.summary_path }}
         run: |
           set -euo pipefail
           ACTUAL_SOURCE_SHA="$(git rev-parse HEAD)"
@@ -318,6 +316,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.AUTOMIX_PRIVATE_REPO_TOKEN }}
           SOURCE_REF: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'implementation/automix-full-plan' }}
+          PROFILE_REPORT: ${{ steps.profile_analysis.outputs.report_path }}
+          PROFILE_SUMMARY: ${{ steps.profile_analysis.outputs.summary_path }}
         run: |
           set -euo pipefail
           TAG="temporary-build-${GITHUB_RUN_NUMBER}"
@@ -325,8 +325,8 @@ jobs:
           MIGRATION_APK="app/build/outputs/apk/legacyMigration/debug/app-legacyMigration-debug.apk"
           QA_APK="app/build/outputs/apk/automix/qa/app-automix-qa.apk"
           gh release create "$TAG" "$DEBUG_APK" "$MIGRATION_APK" "$QA_APK" \
-            --repo mohammed123-pixel/Automation \
             "$PROFILE_REPORT" "$PROFILE_SUMMARY" \
+            --repo mohammed123-pixel/Automation \
             --title "AUTOMIX temporary build #${GITHUB_RUN_NUMBER}" \
             --notes "Temporary build pipeline. Source ref: ${SOURCE_REF}. Source SHA: ${SOURCE_SHA}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           mapfile -t OLD_TAGS < <(gh release list --repo mohammed123-pixel/Automation \
