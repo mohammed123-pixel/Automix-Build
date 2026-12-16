@@ -430,9 +430,13 @@ jobs:
           for file in "$RUNNER_TEMP"/automix-*.log; do
             [[ -f "$file" ]] && cp "$file" "$DIAG/logs/"
           done
+          if [[ -d source/build/reports ]]; then
+            mkdir -p "$DIAG/reports/root-gradle"
+            cp -R source/build/reports/. "$DIAG/reports/root-gradle/" 2>/dev/null || true
+          fi
           if [[ -d source/app/build/reports ]]; then
-            mkdir -p "$DIAG/reports/gradle"
-            cp -R source/app/build/reports/. "$DIAG/reports/gradle/" 2>/dev/null || true
+            mkdir -p "$DIAG/reports/app-gradle"
+            cp -R source/app/build/reports/. "$DIAG/reports/app-gradle/" 2>/dev/null || true
           fi
           if [[ -d source/app/build/test-results ]]; then
             mkdir -p "$DIAG/reports/junit"
