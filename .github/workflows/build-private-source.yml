@@ -81,6 +81,7 @@ jobs:
           node-version: 22
 
       - name: Check and test Cloudflare Worker
+        if: github.event.action != 'automix-source-build-only'
         working-directory: source/cloudflare-worker
         run: |
           npm run check
