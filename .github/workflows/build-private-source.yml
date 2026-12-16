@@ -422,7 +422,7 @@ jobs:
             echo "- Unit tests: $TEST_OUTCOME"
             echo "- JUnit report extraction: $UNIT_REPORT_OUTCOME"
             echo "- QA source compile: $QA_COMPILE_OUTCOME"
-            echo "- APKs are published only after build and unit tests pass."
+            echo "- APKs are published after successful build and QA source compilation; unit tests are skipped only for the explicit build-only event."
             echo "- No Actions artifacts are uploaded to this public repository."
             echo "- Emulator UI tests remain a separate manual QA gate."
           } >> "$GITHUB_STEP_SUMMARY"
