@@ -285,7 +285,6 @@ jobs:
       - name: Summarize Android unit test results
         id: unit_report
         if: steps.unit_tests.outcome == 'success'
-        continue-on-error: true
         working-directory: source
         run: |
           set -euo pipefail
