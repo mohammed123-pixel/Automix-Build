@@ -84,8 +84,9 @@ jobs:
         if: github.event.action != 'automix-source-build-only'
         working-directory: source/cloudflare-worker
         run: |
-          npm run check
-          npm test
+          set -o pipefail
+          npm run check 2>&1 | tee "$RUNNER_TEMP/automix-worker-check.log"
+          npm test 2>&1 | tee "$RUNNER_TEMP/automix-worker-tests.log"
 
       - name: Set up Java
         uses: actions/setup-java@v5
@@ -151,7 +152,8 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          gradle assembleAutomixDebug assembleLegacyMigrationDebug assembleAutomixQa --stacktrace --profile
+          set -o pipefail
+          gradle assembleAutomixDebug assembleLegacyMigrationDebug assembleAutomixQa --stacktrace --profile 2>&1 | tee "$RUNNER_TEMP/automix-apk-build.log"
 
       - name: Analyze Gradle APK build profile
         id: profile_analysis
@@ -281,7 +283,9 @@ jobs:
         id: unit_tests
         if: github.event.action != 'automix-source-build-only' && steps.build_apks.outcome == 'success'
         working-directory: source
-        run: gradle testAutomixDebugUnitTest --stacktrace
+        run: |
+          set -o pipefail
+          gradle testAutomixDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/automix-unit-tests.log"
 
       - name: Summarize Android unit test results
         id: unit_report
@@ -347,8 +351,9 @@ jobs:
         if: steps.build_apks.outcome == 'success' && (github.event.action == 'automix-source-build-only' || steps.unit_tests.outcome == 'success')
         working-directory: source
         run: |
-          gradle :app:compileAutomixQaAndroidTestKotlin --stacktrace --profile
-          gradle help --task connectedAutomixQaAndroidTest --stacktrace
+          set -o pipefail
+          gradle :app:compileAutomixQaAndroidTestKotlin --stacktrace --profile 2>&1 | tee "$RUNNER_TEMP/automix-qa-compile.log"
+          gradle help --task connectedAutomixQaAndroidTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/automix-qa-tasks.log"
 
       - name: Inspect APK identities and QA permissions
         id: inspect_apks
@@ -390,7 +395,11 @@ jobs:
           DEBUG_APK="app/build/outputs/apk/automix/debug/app-automix-debug.apk"
           MIGRATION_APK="app/build/outputs/apk/legacyMigration/debug/app-legacyMigration-debug.apk"
           QA_APK="app/build/outputs/apk/automix/qa/app-automix-qa.apk"
-          ASSETS=("$DEBUG_APK" "$MIGRATION_APK" "$QA_APK")
+          RELEASE_DIR="$RUNNER_TEMP/automix-release-assets"
+          mkdir -p "$RELEASE_DIR"
+          cp "$DEBUG_APK" "$RELEASE_DIR/automix.apk"
+          test -s "$RELEASE_DIR/automix.apk"
+          ASSETS=("$RELEASE_DIR/automix.apk" "$MIGRATION_APK" "$QA_APK")
           for candidate in "$PROFILE_REPORT" "$PROFILE_SUMMARY" "$UNIT_TEST_SUMMARY" "$UNIT_TEST_ARCHIVE"; do
             if [[ -n "$candidate" && -s "$candidate" ]]; then ASSETS+=("$candidate"); fi
           done
@@ -404,6 +413,57 @@ jobs:
           for old_tag in "${OLD_TAGS[@]}"; do
             gh release delete "$old_tag" --repo mohammed123-pixel/Automation --cleanup-tag --yes
           done
+
+      - name: Collect build and test diagnostics (always)
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build_apks.outcome }}
+          PROFILE_OUTCOME: ${{ steps.profile_analysis.outcome }}
+          TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
+          UNIT_REPORT_OUTCOME: ${{ steps.unit_report.outcome }}
+          QA_COMPILE_OUTCOME: ${{ steps.qa_compile.outcome }}
+          APK_INSPECTION_OUTCOME: ${{ steps.inspect_apks.outcome }}
+        run: |
+          set -u
+          DIAG="$RUNNER_TEMP/automix-diagnostics"
+          mkdir -p "$DIAG/logs" "$DIAG/reports"
+          for file in "$RUNNER_TEMP"/automix-*.log; do
+            [[ -f "$file" ]] && cp "$file" "$DIAG/logs/"
+          done
+          if [[ -d source/app/build/reports ]]; then
+            mkdir -p "$DIAG/reports/gradle"
+            cp -R source/app/build/reports/. "$DIAG/reports/gradle/" 2>/dev/null || true
+          fi
+          if [[ -d source/app/build/test-results ]]; then
+            mkdir -p "$DIAG/reports/junit"
+            cp -R source/app/build/test-results/. "$DIAG/reports/junit/" 2>/dev/null || true
+          fi
+          {
+            echo "# AUTOMIX build diagnostics"
+            echo
+            echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- Source ref: ${SOURCE_REF:-unknown}"
+            echo "- Source SHA: ${SOURCE_SHA:-unknown}"
+            echo "- APK build: ${BUILD_OUTCOME:-not-run}"
+            echo "- Gradle profile analysis: ${PROFILE_OUTCOME:-not-run}"
+            echo "- Unit tests: ${TEST_OUTCOME:-not-run}"
+            echo "- JUnit report extraction: ${UNIT_REPORT_OUTCOME:-not-run}"
+            echo "- QA source compile: ${QA_COMPILE_OUTCOME:-not-run}"
+            echo "- APK inspection: ${APK_INSPECTION_OUTCOME:-not-run}"
+            echo
+            echo "## Captured files"
+            find "$DIAG" -type f -printf '%P (%s bytes)\\n' | sort
+          } > "$DIAG/README.md"
+          cat "$DIAG/README.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure diagnostics and test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: automix-build-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/automix-diagnostics
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Build summary
         if: always()
@@ -423,7 +483,9 @@ jobs:
             echo "- Unit tests: $TEST_OUTCOME"
             echo "- JUnit report extraction: $UNIT_REPORT_OUTCOME"
             echo "- QA source compile: $QA_COMPILE_OUTCOME"
+            echo "- Installable debug APK release asset: automix.apk"
             echo "- APKs are published after successful build and QA source compilation; unit tests are skipped only for the explicit build-only event."
+            echo "- Build/test logs and available reports are uploaded on every outcome as a 30-day diagnostics artifact."
             echo "- No Actions artifacts are uploaded to this public repository."
             echo "- Emulator UI tests remain a separate manual QA gate."
           } >> "$GITHUB_STEP_SUMMARY"
