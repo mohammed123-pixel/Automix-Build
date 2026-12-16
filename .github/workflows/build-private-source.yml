@@ -2,7 +2,7 @@ name: AUTOMIX Temporary Private-Source Build
 
 on:
   repository_dispatch:
-    types: [automix-source-updated]
+    types: [automix-source-updated, automix-source-build-only]
   workflow_dispatch:
     inputs:
       source_ref:
@@ -278,7 +278,7 @@ jobs:
 
       - name: Run unit tests
         id: unit_tests
-        if: steps.build_apks.outcome == 'success'
+        if: github.event.action != 'automix-source-build-only' && steps.build_apks.outcome == 'success'
         working-directory: source
         run: gradle testAutomixDebugUnitTest --stacktrace
 
@@ -343,7 +343,7 @@ jobs:
 
       - name: Compile isolated QA instrumentation sources
         id: qa_compile
-        if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success'
+        if: steps.build_apks.outcome == 'success' && (github.event.action == 'automix-source-build-only' || steps.unit_tests.outcome == 'success')
         working-directory: source
         run: |
           gradle :app:compileAutomixQaAndroidTestKotlin --stacktrace --profile
@@ -351,7 +351,7 @@ jobs:
 
       - name: Inspect APK identities and QA permissions
         id: inspect_apks
-        if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success' && steps.qa_compile.outcome == 'success'
+        if: steps.build_apks.outcome == 'success' && (github.event.action == 'automix-source-build-only' || steps.unit_tests.outcome == 'success') && steps.qa_compile.outcome == 'success'
         working-directory: source
         run: |
           set -euo pipefail
@@ -374,7 +374,7 @@ jobs:
           sha256sum "$DEBUG_APK" "$MIGRATION_APK" "$QA_APK" | tee "$RUNNER_TEMP/automix-apk-sha256.txt"
 
       - name: Publish APKs to private Automation release
-        if: steps.build_apks.outcome == 'success' && steps.unit_tests.outcome == 'success' && steps.qa_compile.outcome == 'success' && steps.inspect_apks.outcome == 'success'
+        if: steps.build_apks.outcome == 'success' && (github.event.action == 'automix-source-build-only' || steps.unit_tests.outcome == 'success') && steps.qa_compile.outcome == 'success' && steps.inspect_apks.outcome == 'success'
         working-directory: source
         env:
           GH_TOKEN: ${{ secrets.AUTOMIX_PRIVATE_REPO_TOKEN }}
